@@ -1,0 +1,501 @@
+# ============================================================
+# MDS NO MÉTRICO POR CADA VARIABLE DUMMY
+# SIN DIMENSIONES PREESTABLECIDAS
+#
+# Para cada dummy:
+# - Se filtran por cada caso con dummy = 1
+# - Se estima un MDS no métrico
+# - Se genera scree plot
+# - Se genera gráfico 3D
+# - El stress se muestra en consola
+# - Se interpreta cada dimensión según correlaciones variable-eje
+# ============================================================
+
+# Paquetes ----------------------------------------------------
+pkgs <- c(  "readxl", "dplyr", "ggplot2", "plotly",
+  "smacof", "tibble")
+
+faltan <- pkgs[!sapply(pkgs, requireNamespace, quietly = TRUE)]
+if (length(faltan) > 0) install.packages(faltan, dependencies = TRUE)
+
+invisible(lapply(pkgs, library, character.only = TRUE))
+
+# CARGAR BASE
+
+ruta <- file.choose()
+bd <- readxl::read_excel(ruta, sheet = "Hoja1")
+names(bd) <- toupper(trimws(names(bd)))
+cat("\nColumnas disponibles:\n")
+print(names(bd))
+
+# DEFINIR VARIABLES DUMMY
+
+dummy_genero <- c("HOMBRE", "MUJER", "OTRO")
+dummy_rutas <- c(  "SAN JUAN", "PLATA", "TENANGO","IXTLAHUACA", "OLIVO", "TEMOAYA")
+dummy_horarios <- c("6AM", "11AM", "12PM", "1PM", "3PM", "5PM", "7PM")
+
+tabla_dummies <- data.frame(bloque = c(
+    rep("GÃ©nero", length(dummy_genero)),
+    rep("Rutas", length(dummy_rutas)),
+    rep("Horarios", length(dummy_horarios))),
+  dummy = c(dummy_genero, dummy_rutas, dummy_horarios),
+  stringsAsFactors = FALSE)
+faltantes_dummies <- setdiff(tabla_dummies$dummy, names(bd))
+if (length(faltantes_dummies) > 0) {
+  stop(
+    paste(
+      "Faltan estas variables dummy:",
+      paste(faltantes_dummies, collapse = ", ")
+    )
+  )
+}
+
+# Validar dummies 0/1
+for (v in tabla_dummies$dummy) {
+  valores <- sort(unique(na.omit(as.numeric(as.character(bd[[v]])))))
+  
+  if (!all(valores %in% c(0, 1))) {
+    stop(
+      paste(
+        "La variable", v,
+        "no estÃ¡ codificada como dummy 0/1. Valores encontrados:",
+        paste(valores, collapse = ", ")
+      )
+    )
+  }
+}
+# DEFINIR VARIABLES SUSTANTIVAS DEL MDS
+
+items_mds <- c(
+  paste0("PM", 1:7),
+  paste0("VD", 1:12),
+  paste0("VI", 1:2),
+  paste0("NI", 1:2))
+
+items_mds <- intersect(items_mds, names(bd))
+
+if (length(items_mds) < 4) {stop("Hay muy pocas variables sustantivas disponibles para estimar el MDS.")}
+cat("\nVariables usadas en el MDS:\n")
+print(items_mds)
+# Identificador
+if ("ENCUESTADO" %in% names(bd)) {  id_var <- "ENCUESTADO"} else if ("ID" %in% names(bd)) {
+  id_var <- "ID"} else {  bd$ID_GENERADO <- seq_len(nrow(bd))  id_var <- "ID_GENERADO"}
+# FUNCIÓN PARA INTERPRETAR EJES MDS
+
+interpretar_ejes_mds <- function(datos_items, coords, pct_total_ejes,
+                                 umbral = 0.30, top_n = 6) {
+  
+  ejes <- c("Eje1", "Eje2", "Eje3")
+  
+  correlaciones <- do.call(
+    rbind,
+    lapply(ejes, function(eje) {
+      do.call(
+        rbind,
+        lapply(names(datos_items), function(var) {
+          
+          r <- suppressWarnings(
+            cor(
+              datos_items[[var]],
+              coords[[eje]],
+              method = "spearman",
+              use = "complete.obs"
+            )
+          )
+          
+          data.frame(
+            eje = eje,
+            variable = var,
+            correlacion_spearman = r,
+            abs_correlacion = abs(r),
+            signo = ifelse(r >= 0, "positiva", "negativa"),
+            stringsAsFactors = FALSE
+          )
+        })
+      )
+    })
+  )
+  
+  correlaciones <- correlaciones |>
+    dplyr::arrange(eje, dplyr::desc(abs_correlacion))
+  
+  interpretacion <- do.call(
+    rbind,
+    lapply(ejes, function(eje) {
+      
+      temp <- correlaciones |>
+        dplyr::filter(eje == !!eje) |>
+        dplyr::arrange(dplyr::desc(abs_correlacion))
+      
+      temp_fuerte <- temp |>
+        dplyr::filter(abs_correlacion >= umbral)
+      
+      if (nrow(temp_fuerte) == 0) {
+        temp_fuerte <- temp |> dplyr::slice(1:min(top_n, nrow(temp)))
+      } else {
+        temp_fuerte <- temp_fuerte |> dplyr::slice(1:min(top_n, nrow(temp_fuerte)))
+      }
+      
+      temp_fuerte$porcentaje_eje <- round(
+        pct_total_ejes[match(eje, ejes)],
+        2
+      )
+      
+      temp_fuerte
+    })
+  )
+  
+  return(
+    list(
+      correlaciones = correlaciones,
+      interpretacion = interpretacion
+    )
+  )
+}
+
+# FUNCIÓN PRINCIPAL PARA CADA DUMMY
+analizar_dummy_mds <- function(dummy, bloque) {
+  
+  cat("\n\n============================================================\n")
+  cat("MDS NO MÉTRICO PARA:", dummy, "\n")
+  cat("Bloque:", bloque, "\n")
+  cat("SÃ³lo casos con", dummy, "= 1\n")
+  cat("============================================================\n")
+  
+  # Filtrar sólo casos positivos de la dummy
+  bd_sub <- bd[as.numeric(as.character(bd[[dummy]])) == 1, ]
+  cat("\nNÃºmero inicial de casos con", dummy, "= 1:\n")
+  cat(nrow(bd_sub), "\n")
+  if (nrow(bd_sub) < 5) {
+    cat("\nNo hay suficientes casos para estimar un MDS 3D estable.\n")
+    return(NULL)}
+  # Preparar datos
+  datos_items <- bd_sub[, items_mds]
+  datos_items <- as.data.frame(
+    lapply(datos_items, function(x) as.numeric(as.character(x))))
+  casos_validos <- complete.cases(datos_items)
+  datos_items <- datos_items[casos_validos, ]
+  id_sub <- bd_sub[[id_var]][casos_validos]
+  cat("\nCasos vÃ¡lidos despuÃ©s de eliminar incompletos:\n")
+  cat(nrow(datos_items), "\n")
+  if (nrow(datos_items) < 5) {
+    cat("\nNo hay suficientes casos completos para estimar el MDS.\n")
+    return(NULL)}
+  # Eliminar variables sin variación dentro del subgrupo
+  varianzas <- sapply(datos_items, var, na.rm = TRUE)
+  vars_validas <- names(varianzas)[varianzas > 0]
+  datos_items <- datos_items[, vars_validas, drop = FALSE]
+  cat("\nVariables con variabilidad usadas en este subgrupo:\n")
+  print(names(datos_items))
+  if (ncol(datos_items) < 3) {
+    cat("\nNo hay suficientes variables con variabilidad para estimar el MDS.\n")
+    return(NULL)}
+  
+ #Distancia entre individuos
+  distancia <- dist(datos_items, method = "euclidean")
+  if (max(as.numeric(distancia), na.rm = TRUE) == 0) {
+    cat("\nTodas las distancias son cero. No se puede estimar MDS.\n")
+    return(NULL)}
+  
+  # Scree plot
+  set.seed(2026)
+  k_max <- min(6, nrow(datos_items) - 1)
+  ks <- 1:k_max
+  ajustes <- lapply(ks, function(k) {
+    smacof::mds(
+      distancia,
+      ndim = k,
+      type = "ordinal",
+      ties = "primary",
+      itmax = 2000,
+      eps = 1e-10,
+      verbose = FALSE)})
+  scree_df <- tibble::tibble(
+    dimensiones = ks,
+    stress = sapply(ajustes, function(x) x$stress))
+  scree_df$r2 <- 1 - scree_df$stress^2
+  scree_df$porcentaje_total_explicado <- scree_df$r2 * 100
+  scree_df$mejora_exp_pct <- c(
+    NA,
+    diff(scree_df$porcentaje_total_explicado))
+  cat("\nStress, RÂ² y porcentaje explicado por nÃºmero de dimensiones:\n")
+  print(scree_df)
+  g_scree <- ggplot(
+    scree_df,
+    aes(x = dimensiones, y = porcentaje_total_explicado)) +
+    geom_line() +
+    geom_point(size = 3) +
+    scale_x_continuous(breaks = ks) +
+    labs(
+      title = paste("Scree plot del MDS no mÃ©trico:", dummy, "-", bloque),
+      subtitle = "El eje Y muestra porcentaje total explicado, no stress",
+      x = "NÃºmero de dimensiones",
+      y = "Porcentaje total explicado (%)") +
+    theme_minimal()
+  print(g_scree)
+  # Ajuste final 3D
+  if (!(3 %in% ks)) {
+    cat("\nNo se puede estimar una soluciÃ³n 3D para", dummy, "\n")
+    return(NULL)}
+  fit3 <- ajustes[[which(ks == 3)]]
+  coords <- as.data.frame(fit3$conf)
+  colnames(coords) <- c("Eje1", "Eje2", "Eje3")
+  coords$ENCUESTADO <- id_sub
+  coords$DUMMY <- dummy
+  coords$BLOQUE <- bloque
+  
+  #  R² y porcentaje explicado por eje
+  r2_total <- 1 - fit3$stress^2
+  pct_total_explicado <- r2_total * 100
+  inercia_ejes <- apply(coords[, c("Eje1", "Eje2", "Eje3")], 2, var)
+  if (sum(inercia_ejes, na.rm = TRUE) == 0) {
+    prop_ejes <- c(1/3, 1/3, 1/3)} else {
+    prop_ejes <- inercia_ejes / sum(inercia_ejes)}
+  pct_total_ejes <- prop_ejes * pct_total_explicado
+  pct_df <- data.frame(
+    eje = c("Eje1", "Eje2", "Eje3"),
+    porcentaje_varianza_total = round(pct_total_ejes, 2))
+  cat("\n----------------------------------------\n")
+  cat("RESULTADO FINAL 3D PARA:", dummy, "\n")
+  cat("----------------------------------------\n")
+  cat("Stress-1 final:\n")
+  cat(round(fit3$stress, 6), "\n")
+  cat("\nR cuadrada total:\n")
+  cat(round(r2_total, 6), "\n")
+  cat("\nPorcentaje total explicado:\n")
+  cat(round(pct_total_explicado, 2), "%\n")
+  cat("\nPorcentaje de varianza total explicado por eje:\n")
+  print(pct_df)
+  
+  # Interpretación empírica de dimensiones por correlación
+
+  interp <- interpretar_ejes_mds(
+    datos_items = datos_items,
+    coords = coords,
+    pct_total_ejes = pct_total_ejes,
+    umbral = 0.30,
+    top_n = 6)
+  interpretacion <- interp$interpretacion
+  correlaciones <- interp$correlaciones
+  cat("\nInterpretación empírica de las dimensiones:\n")
+  print(interpretacion[, c(
+      "eje",
+      "porcentaje_eje",
+      "variable",
+      "correlacion_spearman",
+      "signo")])
+  cat("\nLectura resumida por dimensiÃ³n:\n")
+  for (eje in c("Eje1", "Eje2", "Eje3")) {
+    vars_eje <- interpretacion |>
+      dplyr::filter(eje == !!eje) |>
+      dplyr::arrange(dplyr::desc(abs_correlacion))
+    pct_eje <- unique(vars_eje$porcentaje_eje)
+    cat("\n", eje, " - ", pct_eje, "% de varianza total aproximada\n", sep = "")
+    cat("Variables principales:\n")
+    for (i in seq_len(nrow(vars_eje))) {
+      cat(
+        "- ",
+        vars_eje$variable[i],
+        " | r = ",
+        round(vars_eje$correlacion_spearman[i], 3),
+        " | asociaciÃ³n ",
+        vars_eje$signo[i],
+        "\n",
+        sep = "")}}
+  # Etiquetas de ejes
+  top_eje1 <- interpretacion |>
+    dplyr::filter(eje == "Eje1") |>
+    dplyr::arrange(dplyr::desc(abs_correlacion)) |>
+    dplyr::slice(1:3) |>
+    dplyr::pull(variable) |>
+    paste(collapse = " + ")
+  top_eje2 <- interpretacion |>
+    dplyr::filter(eje == "Eje2") |>
+    dplyr::arrange(dplyr::desc(abs_correlacion)) |>
+    dplyr::slice(1:3) |>
+    dplyr::pull(variable) |>
+    paste(collapse = " + ")
+  top_eje3 <- interpretacion |>
+    dplyr::filter(eje == "Eje3") |>
+    dplyr::arrange(dplyr::desc(abs_correlacion)) |>
+    dplyr::slice(1:3) |>
+    dplyr::pull(variable) |>
+    paste(collapse = " + ")
+  lab_x <- paste0(
+    "Eje 1: ",
+    top_eje1,
+    " (",
+    round(pct_total_ejes[1], 1),
+    "%)")
+  lab_y <- paste0("Eje 2: ",
+    top_eje2,
+    " (",
+    round(pct_total_ejes[2], 1),
+    "%)" )
+  
+  lab_z <- paste0(
+    "Eje 3: ",
+    top_eje3,
+    " (",
+    round(pct_total_ejes[3], 1),
+    "%)" )
+  
+  # Centroide
+  centroide <- data.frame(
+    Eje1 = mean(coords$Eje1),
+    Eje2 = mean(coords$Eje2),
+    Eje3 = mean(coords$Eje3),
+    etiqueta = paste("Centroide", dummy))
+  
+  cat("\nCentroide del subgrupo:\n")
+  print(centroide)
+  
+  # Gráfico 3D
+  p_3d <- plotly::plot_ly(
+    data = coords,
+    x = ~Eje1,
+    y = ~Eje2,
+    z = ~Eje3,
+    type = "scatter3d",
+    mode = "markers",
+    marker = list(size = 4, opacity = 0.70),
+    text = ~paste(
+      "Encuestado:", ENCUESTADO,
+      "<br>Dummy:", DUMMY,
+      "<br>Bloque:", BLOQUE),
+    hovertemplate = paste(
+      "%{text}<br>",
+      lab_x, ": %{x:.3f}<br>",
+      lab_y, ": %{y:.3f}<br>",
+      lab_z, ": %{z:.3f}<br>",
+      "<extra></extra>"),
+    name = dummy) |>
+    plotly::add_trace(
+      data = centroide,
+      x = ~Eje1,
+      y = ~Eje2,
+      z = ~Eje3,
+      type = "scatter3d",
+      mode = "markers+text",
+      text = ~etiqueta,
+      textposition = "top center",
+      marker = list(size = 10, symbol = "diamond"),
+      inherit = FALSE,
+      showlegend = FALSE) |>
+    plotly::layout(
+      title = paste(
+        "MDS no mÃ©trico 3D -",
+        dummy,
+        "-",
+        bloque,
+        "- sÃ³lo casos con dummy = 1"),
+      scene = list(
+        xaxis = list(title = lab_x),
+        yaxis = list(title = lab_y),
+        zaxis = list(title = lab_z),
+        aspectmode = "cube"))
+  print(p_3d)
+ # Resumen
+ 
+  resumen <- data.frame(
+    bloque = bloque,
+    dummy = dummy,
+    n = nrow(coords),
+    variables_usadas = ncol(datos_items),
+    stress_3d = round(fit3$stress, 6),
+    r2_total = round(r2_total, 6),
+    porcentaje_total_explicado = round(pct_total_explicado, 2),
+    eje1_pct = round(pct_total_ejes[1], 2),
+    eje2_pct = round(pct_total_ejes[2], 2),
+    eje3_pct = round(pct_total_ejes[3], 2),
+    eje1_variables = top_eje1,
+    eje2_variables = top_eje2,
+    eje3_variables = top_eje3,
+    stringsAsFactors = FALSE )
+  return(
+    list(
+      resumen = resumen,
+      coordenadas = coords,
+      scree = scree_df,
+      interpretacion = interpretacion,
+      correlaciones = correlaciones,
+      centroide = centroide))}
+
+#  EJECUTAR MDS PARA CADA DUMMY
+resultados <- list()
+for (i in seq_len(nrow(tabla_dummies))) {
+  dummy_actual <- tabla_dummies$dummy[i]
+  bloque_actual <- tabla_dummies$bloque[i]
+  resultados[[dummy_actual]] <- analizar_dummy_mds(
+    dummy = dummy_actual,
+    bloque = bloque_actual)}
+
+#  RESUMEN GENERAL
+
+resumen_general <- do.call(
+  rbind,
+  lapply(resultados, function(x) {
+    if (is.null(x)) return(NULL)
+    x$resumen}))
+
+cat("\n\n============================================================\n")
+cat("RESUMEN GENERAL DE TODOS LOS MDS POR DUMMY\n")
+cat("============================================================\n")
+print(resumen_general)
+# TABLA GENERAL DE DIMENSIONES
+interpretacion_general <- do.call(
+  rbind,
+  lapply(names(resultados), function(nombre_dummy) {
+    x <- resultados[[nombre_dummy]]
+    if (is.null(x)) return(NULL)
+    temp <- x$interpretacion
+    temp$dummy <- nombre_dummy
+    temp}))
+cat("\n\n============================================================\n")
+cat("INTERPRETACIóN GENERAL DE DIMENSIONES POR DUMMY\n")
+cat("============================================================\n")
+print(
+  interpretacion_general[, c(
+    "dummy",
+    "eje",
+    "porcentaje_eje",
+    "variable",
+    "correlacion_spearman",
+    "signo")])
+
+# GRÁfico COMPARATIVO DEL PORCENTAJE EXPLICADO POR DUMMY
+if (!is.null(resumen_general) && nrow(resumen_general) > 0) {
+  g_resumen <- ggplot(
+    resumen_general,
+    aes(
+      x = reorder(dummy, porcentaje_total_explicado),
+      y = porcentaje_total_explicado,
+      fill = bloque )) +
+    geom_col() +
+    coord_flip() +
+    labs(
+      title = "Porcentaje total explicado por MDS no mÃ©trico 3D segÃºn dummy",
+      x = "Variable dummy",
+      y = "Porcentaje total explicado (%)") +
+    theme_minimal() +
+    theme(legend.title = element_blank())
+  print(g_resumen)}
+#  NOTA METODOLóGICA
+cat("\nNota metodológica:\n")
+cat("Se estima un MDS no métrico independiente para cada variable dummy.\n")
+cat("Cada analisis incluye únicamente los casos con valor 1 en la dummy correspondiente.\n")
+cat("No se impusieron dimensiones teóricas previas.\n")
+cat("Las dimensiones se interpretaron empíricamente mediante correlaciones de Spearman entre cada variable original y las coordenadas de cada eje MDS.\n")
+cat("Las variables que conforman cada dimensión son las que presentan mayor correlación absoluta con el eje correspondiente.\n")
+cat("El stress se reporta unicamente en consola y no aparece en las gráficas.\n")
+cat("Los scree plots muestran porcentaje total explicado, no stress.\n")
+cat("La R cuadrada se calculÃ³ como R² = 1 - Stress².\n")
+cat("Los porcentajes por eje distribuyen el porcentaje total explicado segun la inercia geométrica de la configuración 3D.\n")
+cat("En MDS no métrico estos porcentajes no equivalen estrictamente a varianza factorial o componentes principales.\n")
+
+###############################################
+##############################################
+
+print(resumen_general)
+
+print(interpretacion_general[, c("dummy","eje","porcentaje_eje","variable","correlacion_spearman","signo")])
